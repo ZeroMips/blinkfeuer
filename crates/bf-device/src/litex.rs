@@ -26,6 +26,7 @@
 //!   captures); that is surfaced as [`DeviceError::Overflow`] after the data that did arrive. The transfer
 //!   geometry can be changed with `BLINKFEUER_LITEX_XFER_KIB` and `BLINKFEUER_LITEX_XFERS`.
 
+use crate::latency::CpuLatency;
 use crate::stock::{drain, plan_ring_with, transfer_err, usb_err, Accounting, RingPlan};
 use crate::{
     Capabilities, CaptureConfig, ChannelMode, Device, DeviceError, DeviceInfo, Pattern, ReadResult,
@@ -575,8 +576,18 @@ impl Device for LitexDevice {
             finished: false,
             stopped: false,
             report: StreamReport::default(),
+            _latency: None,
         };
-        s.report.note = Some(format!("xfer={}x{}", plan.xfer, plan.count));
+        // The gateware buffer (32 KB) lasts ~800 us at 40 MB/s: keep the host CPU out of the deep
+        // idle states during which the xHCI pauses the endpoint (see the latency module).
+        let latency = match CpuLatency::for_capture() {
+            Ok(l) => {
+                s._latency = Some(l);
+                String::new()
+            }
+            Err(remark) => format!("; {remark}"),
+        };
+        s.report.note = Some(format!("xfer={}x{}{latency}", plan.xfer, plan.count));
         s.begin()?;
         Ok(Box::new(s))
     }
@@ -598,6 +609,8 @@ struct LitexStream {
     finished: bool,
     stopped: bool,
     report: StreamReport,
+    /// CPU latency request held while the stream exists.
+    _latency: Option<CpuLatency>,
 }
 
 impl LitexStream {

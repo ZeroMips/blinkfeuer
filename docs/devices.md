@@ -52,6 +52,13 @@ die at a few MB/s.
     verifies the data on the reading thread failed every time, and the application's capture path (separate
     reader thread and queue) completed 4 of 5 runs with twice as many busy processes as cores. Close heavy
     programs while capturing at high rates.
+  - Low rates on an idle host: below 50 MB/s (measured at 40 MB/s: 16 channels at 20 MHz, 8 at 40 MHz,
+    4 at 80 MHz) an idle machine's USB controller may stop serving the analyzer for up to about 1.1 ms
+    while the CPU sleeps deeply. The USB 3 spec allows that (1 ms default latency tolerance); the gateware
+    buffer (32 KB) lasts about 0.8 ms at 40 MB/s, so such captures ended with "device FIFO overflow" (0 of
+    6 runs exact). Blinkfeuer therefore asks the kernel to keep the CPU wake-up latency at 20 us during a
+    LiteX capture (`/dev/cpu_dma_latency`, access through the udev rule, see [install.md](install.md)):
+    with it 6 of 6 runs were exact. Without access it reports `no CPU latency request` and captures anyway.
   - One USB 3 port of the test machine does not work with any firmware.
 - **Transfers** are kept small (512 KiB, up to 24 in flight) to stay within Linux's default `usbfs_memory_mb`
   of 16. Raise it if other programs use USB bulk transfers at the same time.

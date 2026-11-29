@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod fx2lafw;
+pub mod latency;
 pub mod litex;
 pub mod session;
 pub mod sim;

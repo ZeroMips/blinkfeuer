@@ -23,12 +23,23 @@ target/release/blinkfeuer --install-desktop
 Install the udev rule and replug the analyzer:
 
 ```sh
-sudo cp udev/99-blinkfeuer.rules /etc/udev/rules.d/
+sudo cp udev/70-blinkfeuer.rules /etc/udev/rules.d/
 sudo udevadm control --reload && sudo udevadm trigger
 ```
 
+The number must stay below 73: systemd turns the `uaccess` tag into an access list for the logged-in user
+in `73-seat-late.rules`, so a tag added by a later file has no effect. Earlier versions were named
+`99-blinkfeuer.rules`; remove that file when you install this one.
+
 The rule covers the SLogic16U3 (stock firmware and LiteX gateware) and FX2 analyzers, before and after the
 firmware load. Device details are in [devices.md](devices.md).
+
+The rule also gives the logged-in user access to `/dev/cpu_dma_latency`. During a LiteX capture Blinkfeuer
+asks the kernel to keep the CPU wake-up latency at 20 us or less (the request ends with the capture). On an
+idle host the USB controller may otherwise pause the stream for up to about 1 ms (the USB 3 default latency
+tolerance), longer than the LiteX gateware buffer lasts below 50 MB/s: such captures then end with a FIFO
+overflow. Without access, `bfcli stream` reports `no CPU latency request` and the capture runs without it;
+`BLINKFEUER_NO_CPU_LATENCY=1` skips the request.
 
 ## Windows Subsystem for Linux
 
