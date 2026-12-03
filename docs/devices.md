@@ -22,7 +22,16 @@ capture of the simulator right away.
 ## SLogic16U3, stock firmware
 
 Acquisition has been run on hardware at full rate with the analyzer's own test patterns, with exact sample
-counts. **Not yet tried with real probe signals.**
+counts. Probe captures have been used once (a floppy drive's read data).
+
+- **Samplerate of input captures fixed on 2026-12-03.** Until then Blinkfeuer pulsed the firmware's reset
+  after selecting the inputs, which also resets the rate to the firmware default (800 MHz / 11, about
+  72.7 MHz). Every capture of the inputs ran at that rate whatever was set, so its time axis is off by the
+  factor (set rate / 72.73 MHz). The data itself is complete. Measured since the fix: the stream delivers the
+  set rate at 5 to 200 MHz (16 ch), 400 MHz (8 ch) and 20 and 800 MHz (4 ch).
+- The test patterns (`counter`, `emulation`) do not show the samplerate: the counter streams at about
+  450 MB/s at any setting. Check the rate with the `inputs` pattern: wire bytes per second times 8 divided by
+  the channel count.
 
 The stock firmware only enumerates over a SuperSpeed (USB 3) link, so use a USB 3 port and cable. If the
 analyzer does not show up on a port that worked before, rebinding the host controller has fixed it.

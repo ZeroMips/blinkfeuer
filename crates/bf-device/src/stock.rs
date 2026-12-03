@@ -165,11 +165,7 @@ pub fn set_vref<R: RegIo>(r: &mut R, volts: f64) -> Result<(), DeviceError> {
 
 /// Select the inputs or a test pattern.
 pub fn set_pattern<R: RegIo>(r: &mut R, p: Pattern) -> Result<(), DeviceError> {
-    aux_set_word(r, AUX_TEST, pattern_code(p)?, "test pattern")?;
-    if p == Pattern::Inputs {
-        reset(r)?; // selecting Normal also issues a reset
-    }
-    Ok(())
+    aux_set_word(r, AUX_TEST, pattern_code(p)?, "test pattern")
 }
 
 /// Pulse the reset bit.
@@ -771,14 +767,14 @@ mod tests {
     }
 
     #[test]
-    fn normal_pattern_issues_a_reset() {
-        let mut f = Fake::new();
-        set_pattern(&mut f, Pattern::Inputs).unwrap();
-        let w = writes(&f);
-        assert_eq!(&w[w.len() - 2..], &[(R_CTRL, CTRL_RST), (R_CTRL, 0)]);
-        let mut f = Fake::new();
-        set_pattern(&mut f, Pattern::Counter).unwrap();
-        assert!(!writes(&f).iter().any(|&(a, _)| a == R_CTRL));
+    fn configure_never_resets_after_the_samplerate() {
+        // A reset puts the firmware back to its default rate (800 MHz / 11 = 72.7 MHz): a reset after
+        // the rate block made every input capture run at that rate whatever was asked for.
+        for p in [Pattern::Inputs, Pattern::Counter] {
+            let mut f = Fake::new();
+            set_pattern(&mut f, p).unwrap();
+            assert!(!writes(&f).iter().any(|&(a, _)| a == R_CTRL), "{p:?}");
+        }
     }
 
     #[test]
