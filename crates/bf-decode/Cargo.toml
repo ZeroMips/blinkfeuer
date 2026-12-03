@@ -1,6 +1,6 @@
 [package]
 name = "bf-decode"
-description = "Protocol decoders (UART, SPI, I2C) for blinkfeuer, working on the capture store's change events"
+description = "Protocol decoders (UART, SPI, I2C, MFM) for blinkfeuer, working on the capture store's change events"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

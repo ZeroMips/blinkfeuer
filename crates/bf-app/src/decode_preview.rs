@@ -80,6 +80,7 @@ pub fn build(cfg: &Config, names: &[String]) -> Preview {
         Config::Uart(c) => uart(c, names),
         Config::Spi(c) => spi(c, names),
         Config::I2c(c) => i2c(c, names),
+        Config::Mfm(c) => mfm(c, names),
     }
 }
 
@@ -246,6 +247,68 @@ fn spi(cfg: &bf_decode::spi::SpiConfig, names: &[String]) -> Preview {
     }
 }
 
+fn mfm(cfg: &bf_decode::mfm::MfmConfig, names: &[String]) -> Preview {
+    use bf_decode::mfm::{crc16, Mfm, A1_SYNC};
+    use bf_decode::synth::{mfm_bytes, mfm_raw};
+    const CELL: f64 = 6.0;
+    let id = [0xFE, 0x02, 0x00, 0x05, 0x02];
+    let crc = [0xA1, 0xA1, 0xA1]
+        .iter()
+        .chain(&id)
+        .fold(0xFFFF, |c, &b| crc16(c, b));
+    let (mut bits, mut prev) = (Vec::new(), false);
+    mfm_bytes(&[0x00; 2], &mut prev, &mut bits);
+    let sync_at = bits.len();
+    for _ in 0..3 {
+        mfm_raw(A1_SYNC, &mut prev, &mut bits);
+    }
+    let id_at = bits.len();
+    mfm_bytes(&id, &mut prev, &mut bits);
+    mfm_bytes(&[(crc >> 8) as u8, crc as u8, 0x4E], &mut prev, &mut bits);
+    let len = (bits.len() as f64 * CELL) as usize + 8;
+    let rate = cfg.rate * 2.0 * CELL;
+    let init = if cfg.active_low { 1 << cfg.data } else { 0 };
+    let mut w = Wave::new(rate, len, init);
+    w.flux(cfg.data, 4.0, CELL, &bits, 2, cfg.active_low, |_| 0.0);
+    let mut bit_labels = Vec::new();
+    let at = |i: usize| 4.0 + (i as f64 - 0.5) * CELL;
+    for k in 0..3 {
+        let b = sync_at + 16 * k;
+        bit_labels.push((at(b), at(b + 16), "A1*".to_string()));
+    }
+    for (k, text) in ["FE", "C", "H", "R", "N", "CRC", "CRC"].iter().enumerate() {
+        let b = id_at + 16 * k;
+        bit_labels.push((at(b), at(b + 16), text.to_string()));
+    }
+    let lanes = decode(&w, Box::new(Mfm::new(cfg.clone())));
+    Preview {
+        len,
+        rows: vec![SigRow {
+            label: format!("RD  {}", chan(names, cfg.data)),
+            levels: levels_of(&w, cfg.data),
+        }],
+        marks: Vec::new(),
+        bit_labels,
+        lanes: vec![
+            ("bytes".into(), lanes[0].clone()),
+            ("fields".into(), lanes[1].clone()),
+            ("records".into(), lanes[2].clone()),
+        ],
+        caption: vec![
+            format!(
+                "A sector ID record: three A1 sync marks (a clock bit is missing, so they cannot occur in data), the ID mark FE, cylinder 2, head 0, sector 5, size 512 and the CRC. Bit cell {} ({} kbit/s).",
+                format_duration(1.0 / (2.0 * cfg.rate)),
+                cfg.rate / 1e3
+            ),
+            format!(
+                "Each pulse ({}) is a flux transition, 2, 3 or 4 bit cells apart. A clock that follows the pulses turns them into bits; the data separator of a floppy controller works the same way.",
+                if cfg.active_low { "low" } else { "high" }
+            ),
+        ],
+        trigger: None,
+    }
+}
+
 fn i2c(cfg: &bf_decode::i2c::I2cConfig, names: &[String]) -> Preview {
     const Q: u64 = 8;
     let lead = 3 * Q;
@@ -322,6 +385,7 @@ pub fn build_trigger(t: &ProtocolTrigger, at: TriggerAt, names: &[String]) -> Op
         ProtocolTrigger::Uart(cfg, m) => uart_trigger(cfg, m, at, names),
         ProtocolTrigger::Spi(cfg, m) => spi_trigger(cfg, m, names),
         ProtocolTrigger::I2c(cfg, m) => i2c_trigger(cfg, m, names),
+        ProtocolTrigger::Mfm(cfg, m) => mfm_trigger(cfg, m, names),
     };
     p.0.trigger = trigger_sample(t, at, &p.1);
     if p.0.trigger.is_none() {
@@ -473,6 +537,185 @@ fn uart_trigger(
 /// A concrete value for a pattern value: the fixed bits, and 0101... for the free ones.
 fn concrete(value: u32, care: u32, full: u32) -> u32 {
     (value & care | 0x5555_5555 & !care) & full
+}
+
+/// Builds an MFM example record by record.
+struct MfmExample {
+    bits: Vec<bool>,
+    prev: bool,
+    /// Record spans in bits, with their names.
+    labels: Vec<(usize, usize, String)>,
+}
+
+impl MfmExample {
+    fn new() -> Self {
+        let mut e = MfmExample {
+            bits: Vec::new(),
+            prev: false,
+            labels: Vec::new(),
+        };
+        bf_decode::synth::mfm_bytes(&[0x4E, 0x4E], &mut e.prev, &mut e.bits);
+        e
+    }
+
+    /// Sync marks, the mark byte, `body` and the CRC (wrong if `bad`), then a short gap.
+    fn record(&mut self, mark: u8, body: &[u8], bad: bool, label: String) {
+        use bf_decode::mfm::{crc16, A1_SYNC};
+        use bf_decode::synth::{mfm_bytes, mfm_raw};
+        mfm_bytes(&[0x00; 3], &mut self.prev, &mut self.bits);
+        let start = self.bits.len();
+        for _ in 0..3 {
+            mfm_raw(A1_SYNC, &mut self.prev, &mut self.bits);
+        }
+        let mut rec = vec![mark];
+        rec.extend_from_slice(body);
+        let crc = [0xA1, 0xA1, 0xA1]
+            .iter()
+            .chain(&rec)
+            .fold(0xFFFF, |c, &b| crc16(c, b))
+            ^ if bad { 0x0001 } else { 0 };
+        rec.extend_from_slice(&[(crc >> 8) as u8, crc as u8]);
+        mfm_bytes(&rec, &mut self.prev, &mut self.bits);
+        self.labels.push((start, self.bits.len(), label));
+        mfm_bytes(&[0x4E; 3], &mut self.prev, &mut self.bits);
+    }
+
+    fn id(&mut self, chrn: u32, bad: bool) {
+        let b = chrn.to_be_bytes();
+        let label = format!("ID R{:02X}{}", b[2], if bad { " bad" } else { "" });
+        self.record(0xFE, &b, bad, label);
+    }
+
+    fn data(&mut self, deleted: bool, payload: &[u8], bad: bool) {
+        let label = format!(
+            "{}{}",
+            if deleted { "deleted data" } else { "data" },
+            if bad { " bad" } else { "" }
+        );
+        self.record(if deleted { 0xF8 } else { 0xFB }, payload, bad, label);
+    }
+}
+
+/// MFM: for records, a record that does not match and then one that does (an ID record, or an ID and
+/// its data record); for bytes, a data record holding them. With only the alternative, a record with a
+/// bad CRC.
+fn mfm_trigger(
+    cfg: &bf_decode::mfm::MfmConfig,
+    m: &bf_decode::trigger::MfmMatch,
+    names: &[String],
+) -> (Preview, Wave) {
+    use bf_decode::mfm::{chrn, Mfm, RecordKind};
+    use bf_decode::trigger::MfmLane;
+    const CELL: f64 = 3.0;
+    let mut e = MfmExample::new();
+    let fake = |kind, value| Annotation {
+        start: 0,
+        end: 1,
+        value,
+        lane: 2,
+        kind,
+        bits: bf_decode::mfm::HAS_ID,
+        flags: 0,
+    };
+    let what;
+    match m.lane {
+        MfmLane::Records => {
+            let pat = m.items.iter().find_map(|i| match i {
+                PatItem::MfmRecord(p) => Some(*p),
+                _ => None,
+            });
+            match pat {
+                Some(p) => {
+                    // Free fields: cylinder 2, head 0, sector 5, 128 bytes.
+                    let base = chrn(2, 0, 5, 0);
+                    let target = p.value & p.care | base & !p.care;
+                    let target = target & !0xF8 | (target & 0xFF).min(2);
+                    let other = [
+                        target ^ 0x0100,
+                        target ^ 0x0200,
+                        target ^ 0x01_0000,
+                        target ^ 0x0100_0000,
+                    ]
+                    .into_iter()
+                    .find(|&v| !p.matches(&fake(bf_decode::Kind::MfmId, v)))
+                    .unwrap_or(target ^ 0x0100);
+                    e.id(other, false);
+                    let payload = vec![0xE5; 128 << (target & 0xFF)];
+                    match p.kind {
+                        RecordKind::Any | RecordKind::Id => e.id(target, p.bad),
+                        RecordKind::Data | RecordKind::Deleted => {
+                            e.id(target, false);
+                            e.data(p.kind == RecordKind::Deleted, &payload, p.bad);
+                        }
+                    }
+                    what = format!(
+                        "a record matching {}{}",
+                        bf_decode::mfm::format_record_pattern(&p),
+                        if m.or_bad { " (or any bad record)" } else { "" }
+                    );
+                }
+                None => {
+                    e.id(chrn(2, 0, 4, 0), false);
+                    e.id(chrn(2, 0, 5, 0), true);
+                    what = "a record with a bad CRC".into();
+                }
+            }
+        }
+        MfmLane::Bytes => {
+            let mut payload = vec![0x00u8; 4];
+            for it in &m.items {
+                match *it {
+                    PatItem::Char { value, care } => {
+                        payload.push(concrete(value, care, 0xFF) as u8)
+                    }
+                    _ => payload.extend([0x2E, 0x2E]),
+                }
+            }
+            payload.resize(payload.len().max(128).next_power_of_two().max(128), 0x00);
+            let n = (payload.len() / 128).trailing_zeros();
+            e.id(chrn(2, 0, 5, n as u8), false);
+            e.data(false, &payload, m.items.is_empty());
+            what = if m.items.is_empty() {
+                "a record with a bad CRC".into()
+            } else {
+                format!(
+                    "the bytes {}{}",
+                    crate::setup::format_hex_pattern(&m.items),
+                    if m.or_bad { " (or any bad record)" } else { "" }
+                )
+            };
+        }
+    }
+    let len = ((e.bits.len() + 2) as f64 * CELL) as usize;
+    let init = if cfg.active_low { 1 << cfg.data } else { 0 };
+    let mut w = Wave::new(cfg.rate * 2.0 * CELL, len, init);
+    w.flux(cfg.data, CELL, CELL, &e.bits, 1, cfg.active_low, |_| 0.0);
+    let at = |i: usize| CELL + (i as f64 - 0.5) * CELL;
+    let bit_labels = e
+        .labels
+        .iter()
+        .map(|(a, b, t)| (at(*a), at(*b), t.clone()))
+        .collect();
+    let decoded = decode(&w, Box::new(Mfm::new(cfg.clone())));
+    let p = Preview {
+        len,
+        rows: vec![SigRow {
+            label: format!("RD  {}", chan(names, cfg.data)),
+            levels: levels_of(&w, cfg.data),
+        }],
+        marks: Vec::new(),
+        bit_labels,
+        lanes: vec![
+            ("bytes".into(), decoded[0].clone()),
+            ("records".into(), decoded[2].clone()),
+        ],
+        caption: vec![
+            format!("The trigger looks for {what}; the record before it does not match."),
+            "Free fields are shown as cylinder 2, head 0, sector 5, 128 bytes. T marks the trigger sample.".into(),
+        ],
+        trigger: None,
+    };
+    (p, w)
 }
 
 /// Modbus: a frame that does not begin with the pattern, then one that does (or, with only the
@@ -819,6 +1062,7 @@ fn i2c_trigger(cfg: &bf_decode::i2c::I2cConfig, m: &I2cMatch, names: &[String]) 
                 e.ensure_txn();
                 e.byte(0x2E, false, "2E".into());
             }
+            PatItem::MfmRecord(_) => {}
         }
     }
     // Only the alternative: a byte that is not acknowledged.
@@ -1012,6 +1256,62 @@ mod tests {
             .filter(|a| a.kind == Kind::Data)
             .map(|a| a.value)
             .collect()
+    }
+
+    #[test]
+    fn mfm_trigger_examples_fire() {
+        use bf_decode::mfm::{parse_record_pattern, MfmConfig};
+        use bf_decode::trigger::{MfmLane, MfmMatch};
+        let rec = |t: &str| vec![PatItem::MfmRecord(parse_record_pattern(t).unwrap())];
+        let cases = [
+            MfmMatch::pattern(MfmLane::Records, rec("ID R01"), false),
+            MfmMatch::pattern(MfmLane::Records, rec("C4D H1 R12"), false),
+            MfmMatch::pattern(MfmLane::Records, rec("DATA R03 BAD"), false),
+            MfmMatch::pattern(MfmLane::Records, rec("DEL"), true),
+            MfmMatch::pattern(MfmLane::Records, rec("ID R05"), false),
+            MfmMatch::pattern(MfmLane::Records, rec("N2"), false),
+            MfmMatch::pattern(MfmLane::Records, Vec::new(), true),
+            MfmMatch::pattern(
+                MfmLane::Bytes,
+                crate::setup::parse_hex_pattern("48 * 6F").unwrap(),
+                false,
+            ),
+            MfmMatch::pattern(MfmLane::Bytes, Vec::new(), true),
+        ];
+        for m in cases {
+            for at in [TriggerAt::Start, TriggerAt::End] {
+                let t = ProtocolTrigger::Mfm(MfmConfig::default(), m.clone());
+                let p = build_trigger(&t, at, &[]).unwrap();
+                assert!(p.trigger.is_some(), "{m:?} at {at:?}: {:?}", p.caption);
+                // The decoded rows show the records, all with good CRCs unless bad ones are asked for.
+                let bad = p.lanes[1].1.iter().filter(|a| a.is_error()).count();
+                let wants_bad = m.or_bad && m.items.is_empty()
+                    || matches!(m.items.first(), Some(PatItem::MfmRecord(r)) if r.bad);
+                assert_eq!(bad > 0, wants_bad, "{m:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mfm_example_decodes_its_id_record() {
+        for (rate, active_low) in [(500e3, true), (250e3, false)] {
+            let cfg = bf_decode::mfm::MfmConfig {
+                data: 3,
+                rate,
+                active_low,
+                ..Default::default()
+            };
+            let p = build(&Config::Mfm(cfg), &[]);
+            let ids: Vec<_> = p.lanes[2]
+                .1
+                .iter()
+                .filter(|a| a.kind == Kind::MfmId)
+                .collect();
+            assert_eq!(ids.len(), 1);
+            assert_eq!(ids[0].value, bf_decode::mfm::chrn(2, 0, 5, 2));
+            assert_eq!(ids[0].flags, 0);
+            assert_eq!(p.bit_labels.len(), 10);
+        }
     }
 
     fn uart_cfg() -> UartConfig {

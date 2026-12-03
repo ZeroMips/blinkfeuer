@@ -152,4 +152,85 @@ impl Wave {
         self.set(sda, t + 2 * q, t + 3 * q, true);
         t + 3 * q
     }
+
+    /// Flux transitions on channel `ch`: a pulse of `pulse` samples (at the active level, low if
+    /// `active_low`) at every 1 bit of the MFM bit stream `bits`, one bit every `cell` samples from
+    /// `start` on. `jitter(i)` moves the pulse of bit `i` by that many samples. Returns the sample after
+    /// the last bit.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flux(
+        &mut self,
+        ch: u8,
+        start: f64,
+        cell: f64,
+        bits: &[bool],
+        pulse: u64,
+        active_low: bool,
+        mut jitter: impl FnMut(usize) -> f64,
+    ) -> u64 {
+        for (i, &b) in bits.iter().enumerate() {
+            if b {
+                let t = (start + i as f64 * cell + jitter(i)).round().max(0.0) as u64;
+                self.set(ch, t, t + pulse, !active_low);
+            }
+        }
+        (start + bits.len() as f64 * cell).round() as u64
+    }
+}
+
+/// MFM encoding of bytes (two bits per data bit, clock bit first), continuing after a stream whose last
+/// bit was `prev`.
+pub fn mfm_bytes(bytes: &[u8], prev: &mut bool, out: &mut Vec<bool>) {
+    for &b in bytes {
+        for k in (0..8).rev() {
+            let d = (b >> k) & 1 != 0;
+            out.push(!d && !*prev);
+            out.push(d);
+            *prev = d;
+        }
+    }
+}
+
+/// A raw 16-bit MFM word (a sync mark such as 0x4489, which breaks the clock rule).
+pub fn mfm_raw(word: u16, prev: &mut bool, out: &mut Vec<bool>) {
+    for k in (0..16).rev() {
+        out.push((word >> k) & 1 != 0);
+    }
+    *prev = word & 1 != 0;
+}
+
+/// One IBM format sector as written on a disk: gap, ID record (cylinder `c`, head `h`, sector `r`,
+/// size code from the data length), gap, data record (`deleted`: deleted data mark) with their CRCs,
+/// and a trailing gap. The data length must be 128 << N.
+pub fn mfm_sector(c: u8, h: u8, r: u8, data: &[u8], deleted: bool) -> Vec<bool> {
+    let n = (0u8..8)
+        .find(|&n| 128usize << n == data.len())
+        .expect("sector size 128 << N");
+    let crc = |bytes: &[u8]| bytes.iter().fold(0xFFFF, |c, &b| crate::mfm::crc16(c, b));
+    let (mut out, mut prev) = (Vec::new(), false);
+    mfm_bytes(&[0x4E; 8], &mut prev, &mut out);
+    mfm_bytes(&[0; 12], &mut prev, &mut out);
+    let id = [0xA1, 0xA1, 0xA1, 0xFE, c, h, r, n];
+    for _ in 0..3 {
+        mfm_raw(crate::mfm::A1_SYNC, &mut prev, &mut out);
+    }
+    let k = crc(&id);
+    mfm_bytes(
+        &[0xFE, c, h, r, n, (k >> 8) as u8, k as u8],
+        &mut prev,
+        &mut out,
+    );
+    mfm_bytes(&[0x4E; 22], &mut prev, &mut out);
+    mfm_bytes(&[0; 12], &mut prev, &mut out);
+    for _ in 0..3 {
+        mfm_raw(crate::mfm::A1_SYNC, &mut prev, &mut out);
+    }
+    let mark = if deleted { 0xF8 } else { 0xFB };
+    let mut rec = vec![0xA1, 0xA1, 0xA1, mark];
+    rec.extend_from_slice(data);
+    let k = crc(&rec);
+    rec.extend_from_slice(&[(k >> 8) as u8, k as u8]);
+    mfm_bytes(&rec[3..], &mut prev, &mut out);
+    mfm_bytes(&[0x4E; 8], &mut prev, &mut out);
+    out
 }

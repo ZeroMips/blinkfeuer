@@ -10,6 +10,7 @@
 //! operations per edge. The trigger sample is the end (or the start) of the match.
 
 use crate::i2c::{I2c, I2cConfig};
+use crate::mfm::{Mfm, MfmConfig, RecordPat};
 use crate::spi::{Spi, SpiConfig};
 use crate::uart::{Uart, UartConfig};
 use crate::{flag, Annotation, Decoder, Kind};
@@ -53,6 +54,8 @@ pub enum PatItem {
     },
     /// An I2C STOP.
     Stop,
+    /// An MFM ID or data record.
+    MfmRecord(RecordPat),
     /// Any number of items, also none.
     Gap,
 }
@@ -95,6 +98,7 @@ impl PatItem {
                 a.kind == Kind::Start && (!repeated || a.flags & flag::REPEATED != 0)
             }
             PatItem::Stop => a.kind == Kind::Stop,
+            PatItem::MfmRecord(p) => p.matches(a),
             PatItem::Gap => false,
         }
     }
@@ -107,6 +111,10 @@ impl PatItem {
             | PatItem::Address { value, care, .. } => value & care,
             _ => 0,
         }
+    }
+
+    fn is_mfm_only(&self) -> bool {
+        matches!(self, PatItem::MfmRecord(_))
     }
 
     fn is_i2c_only(&self) -> bool {
@@ -316,6 +324,44 @@ impl I2cMatch {
     }
 }
 
+/// The rows of the MFM decoder a trigger looks at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MfmLane {
+    /// Bytes after a sync mark.
+    Bytes,
+    /// ID and data records.
+    #[default]
+    Records,
+}
+
+/// What to look for on a floppy read data line: bytes matching `items`, or a record matching an
+/// [`PatItem::MfmRecord`] item; with `or_bad` also any record with a CRC error or cut short.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MfmMatch {
+    /// Bytes or records.
+    pub lane: MfmLane,
+    /// The pattern.
+    pub items: Vec<PatItem>,
+    /// Also fire on a bad record.
+    pub or_bad: bool,
+}
+
+impl MfmMatch {
+    /// A normalised pattern.
+    pub fn pattern(lane: MfmLane, items: Vec<PatItem>, or_bad: bool) -> Self {
+        MfmMatch {
+            lane,
+            items: normalize(items),
+            or_bad,
+        }
+    }
+
+    /// One record.
+    pub fn record(p: RecordPat) -> Self {
+        Self::pattern(MfmLane::Records, vec![PatItem::MfmRecord(p)], false)
+    }
+}
+
 /// Which sample of the matched item is the trigger sample.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TriggerAt {
@@ -335,6 +381,8 @@ pub enum ProtocolTrigger {
     Spi(SpiConfig, SpiMatch),
     /// On an I2C bus.
     I2c(I2cConfig, I2cMatch),
+    /// On the read data of a floppy drive.
+    Mfm(MfmConfig, MfmMatch),
 }
 
 /// Longest pattern a trigger takes (items and gaps).
@@ -350,6 +398,8 @@ enum Alternative {
     SpiIncomplete,
     /// An I2C byte not acknowledged.
     I2cNak,
+    /// An MFM record with a CRC error or cut short (on the records lane).
+    MfmBad,
 }
 
 impl Alternative {
@@ -359,6 +409,7 @@ impl Alternative {
             Alternative::UartError => a.is_error(),
             Alternative::SpiIncomplete => a.flags & flag::INCOMPLETE != 0,
             Alternative::I2cNak => a.flags & flag::NAK != 0,
+            Alternative::MfmBad => matches!(a.kind, Kind::MfmId | Kind::MfmData) && a.is_error(),
         }
     }
 }
@@ -367,6 +418,8 @@ impl Alternative {
 /// (items matched, sample where the match began), at most one per position.
 struct Matcher {
     lane: u8,
+    /// The lane the alternative is looked for on.
+    alt_lane: u8,
     items: Vec<PatItem>,
     alternative: Alternative,
     active: Vec<(usize, u64)>,
@@ -441,14 +494,14 @@ impl DecoderTrigger {
                 }
                 continue;
             }
-            if a.lane != m.lane {
+            if a.lane != m.lane && a.lane != m.alt_lane {
                 continue;
             }
             self.max_len = self.max_len.max(a.end.saturating_sub(a.start));
-            let begins = if m.alternative.fires(&a) {
+            let begins = if a.lane == m.alt_lane && m.alternative.fires(&a) {
                 m.active.clear();
                 Some(a.start)
-            } else if m.items.is_empty() {
+            } else if a.lane != m.lane || m.items.is_empty() {
                 None
             } else {
                 step_pattern(&m.items, &mut m.active, &a, a.start, true)
@@ -564,6 +617,9 @@ fn check_pattern(
     bits: u32,
     what: &str,
 ) -> Result<(), String> {
+    if items.iter().any(PatItem::is_mfm_only) {
+        return Err("records only exist on MFM".into());
+    }
     if !alternative && !items.iter().any(|i| *i != PatItem::Gap) {
         return Err(format!("enter at least one {what} to look for"));
     }
@@ -625,6 +681,33 @@ impl ProtocolTrigger {
                 }
                 check_pattern(&m.items, m.or_nak, true, 8, "byte")
             }
+            ProtocolTrigger::Mfm(c, m) => {
+                if c.index == Some(c.data) {
+                    return Err("read data and index are the same channel".into());
+                }
+                if !(c.rate.is_finite() && c.rate > 0.0) {
+                    return Err("set a data rate".into());
+                }
+                match m.lane {
+                    MfmLane::Bytes => check_pattern(&m.items, m.or_bad, false, 8, "byte"),
+                    MfmLane::Records => {
+                        let records = m.items.iter().filter(|i| **i != PatItem::Gap).count();
+                        if records == 0 && !m.or_bad {
+                            return Err("enter a record to look for".into());
+                        }
+                        if m.items.len() > MAX_SEQUENCE {
+                            return Err(format!("at most {MAX_SEQUENCE} items and gaps"));
+                        }
+                        if m.items
+                            .iter()
+                            .any(|i| !matches!(i, PatItem::MfmRecord(_) | PatItem::Gap))
+                        {
+                            return Err("look for records, or switch to bytes".into());
+                        }
+                        Ok(())
+                    }
+                }
+            }
         }
     }
 
@@ -649,6 +732,7 @@ impl ProtocolTrigger {
                         dec: Box::new(Uart::new(cfg.clone())),
                         matcher: Matcher {
                             lane: 1,
+                            alt_lane: 1,
                             items: normalize(items.clone()),
                             alternative: if *or_bad {
                                 Alternative::UartError
@@ -716,11 +800,31 @@ impl ProtocolTrigger {
                 0.0,
                 1.0,
             ),
+            ProtocolTrigger::Mfm(c, m) => (
+                Box::new(Mfm::new(c.clone())),
+                match m.lane {
+                    MfmLane::Bytes => 0,
+                    MfmLane::Records => 2,
+                },
+                normalize(m.items.clone()),
+                if m.or_bad {
+                    Alternative::MfmBad
+                } else {
+                    Alternative::None
+                },
+                0.0,
+                1.0,
+            ),
+        };
+        let alt_lane = match self {
+            ProtocolTrigger::Mfm(..) => 2,
+            _ => lane,
         };
         Ok(Box::new(DecoderTrigger {
             dec,
             matcher: Matcher {
                 lane,
+                alt_lane,
                 items,
                 alternative,
                 active: Vec::new(),
@@ -773,6 +877,162 @@ mod tests {
             }
         }
         None
+    }
+
+    /// Three 128-byte sectors on cylinder 4D, head 1 (sector 3 deleted), 25 samples per bit cell;
+    /// with `damage` a data bit of sector 2 is flipped. Also returns the decoded annotations.
+    fn mfm_wave(damage: bool) -> (Vec<u32>, MfmConfig, Vec<Annotation>) {
+        use crate::synth::mfm_sector;
+        let mut bits = Vec::new();
+        let mut damage_at = 0;
+        for r in 1..=3u8 {
+            let d: Vec<u8> = (0..128u32).map(|i| (i * 3 + r as u32) as u8).collect();
+            if r == 2 {
+                damage_at = bits.len() + 1500;
+            }
+            bits.extend(mfm_sector(0x4D, 1, r, &d, r == 3));
+        }
+        if damage {
+            let i = damage_at;
+            let d = !bits[i + 1];
+            bits[i + 1] = d;
+            bits[i] = !d && !bits[i - 1];
+            bits[i + 2] = !bits[i + 3] && !d;
+        }
+        let cfg = MfmConfig {
+            data: 1,
+            ..Default::default()
+        };
+        let mut w = Wave::new(25e6, bits.len() * 25 + 200, 1 << 1);
+        w.flux(1, 50.0, 25.0, &bits, 4, true, |_| 0.0);
+        let mut st = bf_core::CaptureStore::new(bf_core::StoreConfig::new(
+            bf_core::ChannelCount::new(8).unwrap(),
+            25e6,
+        ));
+        st.push_samples(&w.samples);
+        let anns = crate::engine::decode_all(Box::new(Mfm::new(cfg.clone())), &st);
+        (w.samples, cfg, anns)
+    }
+
+    fn record(t: &str) -> PatItem {
+        PatItem::MfmRecord(crate::mfm::parse_record_pattern(t).unwrap())
+    }
+
+    #[test]
+    fn mfm_trigger_on_a_record() {
+        let (w, cfg, anns) = mfm_wave(false);
+        let rec = |kind: Kind, r: u32| {
+            *anns
+                .iter()
+                .find(|a| a.kind == kind && (a.value >> 8) & 0xFF == r)
+                .unwrap()
+        };
+        let id2 = rec(Kind::MfmId, 2);
+        let t = ProtocolTrigger::Mfm(
+            cfg.clone(),
+            MfmMatch::pattern(MfmLane::Records, vec![record("ID R02")], false),
+        );
+        for chunk in [97, 4096] {
+            assert_eq!(run(&t, &w, 25e6, chunk), Some(id2.end), "chunk {chunk}");
+            assert_eq!(
+                run_at(&t, &w, 25e6, chunk, TriggerAt::Start),
+                Some(id2.start)
+            );
+        }
+        // The deleted data record, by kind alone and with its fields.
+        let del = rec(Kind::MfmData, 3);
+        for p in ["DEL", "DEL C4D H1 R03", "Deleted data C 4D H 01 R 03"] {
+            let t = ProtocolTrigger::Mfm(
+                cfg.clone(),
+                MfmMatch::pattern(MfmLane::Records, vec![record(p)], false),
+            );
+            assert_eq!(run(&t, &w, 25e6, 1000), Some(del.end), "{p}");
+        }
+        // Nothing on head 0.
+        let t = ProtocolTrigger::Mfm(
+            cfg.clone(),
+            MfmMatch::pattern(MfmLane::Records, vec![record("H0")], false),
+        );
+        assert_eq!(run(&t, &w, 25e6, 1000), None);
+    }
+
+    #[test]
+    fn mfm_trigger_on_a_bad_record_and_on_bytes() {
+        let (w, cfg, anns) = mfm_wave(true);
+        let bad = *anns
+            .iter()
+            .find(|a| a.kind == Kind::MfmData && a.is_error())
+            .unwrap();
+        assert_eq!((bad.value >> 8) & 0xFF, 2);
+        let t = ProtocolTrigger::Mfm(
+            cfg.clone(),
+            MfmMatch::pattern(MfmLane::Records, Vec::new(), true),
+        );
+        assert_eq!(run(&t, &w, 25e6, 333), Some(bad.end));
+        let t = ProtocolTrigger::Mfm(
+            cfg.clone(),
+            MfmMatch::pattern(MfmLane::Records, vec![record("BAD")], false),
+        );
+        assert_eq!(run(&t, &w, 25e6, 333), Some(bad.end));
+        // Bytes: the ID mark followed by cylinder 4D, head 1, sector 3.
+        let t = ProtocolTrigger::Mfm(
+            cfg.clone(),
+            MfmMatch::pattern(
+                MfmLane::Bytes,
+                [0xFE, 0x4D, 0x01, 0x03].map(PatItem::exact).to_vec(),
+                false,
+            ),
+        );
+        let r3 = anns
+            .iter()
+            .find(|a| a.lane == 0 && a.kind == Kind::Data && a.value == 0x03 && a.start > bad.end)
+            .unwrap();
+        assert_eq!(run(&t, &w, 25e6, 333), Some(r3.end));
+        // Bytes with "or bad": the bad record fires first.
+        let t = ProtocolTrigger::Mfm(
+            cfg.clone(),
+            MfmMatch::pattern(
+                MfmLane::Bytes,
+                vec![PatItem::exact(0x99), PatItem::exact(0x98)],
+                true,
+            ),
+        );
+        assert_eq!(run(&t, &w, 25e6, 333), Some(bad.end));
+    }
+
+    #[test]
+    fn mfm_trigger_checks() {
+        let cfg = MfmConfig::default();
+        let bad = |m: MfmMatch, c: &MfmConfig| ProtocolTrigger::Mfm(c.clone(), m).check().is_err();
+        assert!(bad(
+            MfmMatch::pattern(MfmLane::Records, Vec::new(), false),
+            &cfg
+        ));
+        assert!(!bad(
+            MfmMatch::pattern(MfmLane::Records, Vec::new(), true),
+            &cfg
+        ));
+        assert!(bad(
+            MfmMatch::pattern(MfmLane::Records, vec![PatItem::exact(1)], false),
+            &cfg
+        ));
+        assert!(bad(
+            MfmMatch::pattern(MfmLane::Bytes, vec![record("ID")], false),
+            &cfg
+        ));
+        assert!(bad(
+            MfmMatch::record(Default::default()),
+            &MfmConfig {
+                index: Some(0),
+                ..cfg.clone()
+            }
+        ));
+        // Records are refused by the other protocols.
+        let t = ProtocolTrigger::I2c(
+            I2cConfig::default(),
+            I2cMatch::pattern(vec![record("ID")], false),
+        );
+        assert!(t.check().is_err());
     }
 
     fn uart_wave(bytes: &[u8]) -> (Vec<u32>, UartConfig, u64) {

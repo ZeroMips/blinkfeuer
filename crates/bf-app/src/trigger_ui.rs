@@ -124,6 +124,7 @@ fn what_to_look_for(
         TriggerMode::Uart => uart(ui, t, probe, names, decoders, edit),
         TriggerMode::Spi => spi(ui, t, names, decoders, edit),
         TriggerMode::I2c => i2c(ui, t, names, decoders, edit),
+        TriggerMode::Mfm => mfm(ui, t, probe, names, decoders, edit),
     }
 }
 
@@ -564,5 +565,63 @@ fn i2c(
         "S START, Sr repeated START, P STOP, @50 address (@50W write, @50R read), 3C data byte, ! after an address or byte: not acknowledged, X a free nibble, * anything in between. E.g. S @50W 01 XX P",
     );
     ui.checkbox(&mut p.i2c_or_nak, "or any byte that is not acknowledged");
+    trigger_point(ui, p);
+}
+
+fn mfm(
+    ui: &mut egui::Ui,
+    t: &mut TriggerSetup,
+    probe: &mut BaudProbe,
+    names: &[String],
+    decoders: &[DecoderChoice],
+    edit: &mut Option<u32>,
+) {
+    protocol_note(ui);
+    let p = &mut t.protocol;
+    let own = Config::Mfm(p.mfm.clone());
+    if let Some(Config::Mfm(c)) = settings(
+        ui,
+        "trg_mfm",
+        &mut p.mfm_source,
+        own,
+        names,
+        decoders,
+        Some(probe),
+        edit,
+    ) {
+        p.mfm = c;
+    }
+    ui.add_space(6.0);
+    ui.label(RichText::new("Look for").color(theme::TEXT).strong());
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut p.mfm_bytes, false, "a record");
+        ui.selectable_value(&mut p.mfm_bytes, true, "bytes");
+    });
+    if p.mfm_bytes {
+        let err = pattern_error(
+            crate::setup::parse_mfm_pattern(&p.mfm_byte_pattern, true),
+            p.mfm_or_bad,
+            "byte",
+        );
+        entry(ui, &mut p.mfm_byte_pattern, 260.0, err.as_deref());
+        dim(
+            ui,
+            "Bytes after a sync mark in hex, e.g. FB 4E 41 (mark byte and data); X is a free nibble, 0b1010XXXX single bits, * any bytes in between.",
+        );
+    } else {
+        let only_bad = p.mfm_or_bad && p.mfm_pattern.trim().is_empty();
+        let err = (!only_bad)
+            .then(|| crate::setup::parse_mfm_pattern(&p.mfm_pattern, false).err())
+            .flatten();
+        entry(ui, &mut p.mfm_pattern, 260.0, err.as_deref());
+        dim(
+            ui,
+            "ID, DATA or DEL (deleted data) for the kind, C, H, R, N with a hex value for cylinder, head, sector and size code (X a free nibble), BAD for a CRC error. E.g. ID C4D H0 R01, DATA R01 BAD. Empty with the box below: any bad record.",
+        );
+    }
+    ui.checkbox(
+        &mut p.mfm_or_bad,
+        "or any record with a CRC error or cut short",
+    );
     trigger_point(ui, p);
 }

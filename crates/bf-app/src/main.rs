@@ -47,7 +47,7 @@ pub struct Opts {
     pub hover: Option<(f32, f32)>,
     /// Fixed row height in points.
     pub row_height: Option<f32>,
-    /// Decoders to add in demo mode (`uart,spi,i2c`).
+    /// Decoders to add in demo mode (`uart,spi,i2c,mfm`).
     pub decode: Vec<String>,
     /// Show the annotation table (screenshots).
     pub table: bool,
@@ -75,7 +75,7 @@ pub struct Opts {
     pub pre_ms: Option<f64>,
     pub post_ms: Option<f64>,
     pub memory_mib: Option<u64>,
-    /// Protocol trigger for the demo capture: uart, spi or i2c (default settings fit the generator pattern).
+    /// Protocol trigger for the demo capture: uart, spi, i2c or mfm (default settings fit the generator pattern).
     pub trigger_mode: Option<String>,
     pub trigger_window: bool,
     pub measure_window: bool,

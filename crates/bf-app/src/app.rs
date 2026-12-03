@@ -579,6 +579,7 @@ impl App {
                     bf_decode::trigger::ProtocolTrigger::Uart(c, _) => Config::Uart(c.clone()),
                     bf_decode::trigger::ProtocolTrigger::Spi(c, _) => Config::Spi(c.clone()),
                     bf_decode::trigger::ProtocolTrigger::I2c(c, _) => Config::I2c(c.clone()),
+                    bf_decode::trigger::ProtocolTrigger::Mfm(c, _) => Config::Mfm(c.clone()),
                 };
                 cfg.check_file_values(channels as u8)
                     .map_err(|e| format!("trigger: {e}"))?;
@@ -2460,6 +2461,9 @@ impl App {
             let r = self.detect_frame_format(&c);
             self.trigger_probe.format_result = Some((c, r));
         }
+        if let Some(k) = self.trigger_probe.mfm_request.take() {
+            self.trigger_probe.mfm_result = Some((k, self.detect_mfm_rate(k.0, k.1)));
+        }
     }
 
     /// Detect the baud rate of the UART on channel `rx` over the whole capture.
@@ -2539,6 +2543,32 @@ impl App {
             let r = self.detect_frame_format(&c);
             self.setup.probe.format_result = Some((c, r));
         }
+        if let Some(k) = self.setup.probe.mfm_request.take() {
+            self.setup.probe.mfm_result = Some((k, self.detect_mfm_rate(k.0, k.1)));
+        }
+    }
+
+    /// Detect the data rate of the MFM read data on channel `ch` over the whole capture.
+    fn detect_mfm_rate(
+        &self,
+        ch: u8,
+        active_low: bool,
+    ) -> Result<bf_decode::mfm::RateGuess, String> {
+        const MAX_EDGES: usize = 300_000;
+        let store = self.store.read();
+        if store.is_empty() {
+            return Err("no capture yet: run one or open a file first".into());
+        }
+        if ch >= store.channels() {
+            return Err(format!("channel {ch} is not in the capture"));
+        }
+        let mut edges: Vec<u64> = Vec::new();
+        store.toggles(ch, store.range(), |p, level| {
+            if level != active_low && edges.len() < MAX_EDGES {
+                edges.push(p);
+            }
+        });
+        bf_decode::mfm::detect_rate(&edges, store.sample_rate())
     }
 
     fn table_panel(&mut self, ui: &mut egui::Ui) {
@@ -2753,6 +2783,7 @@ impl App {
                     "uart" => crate::setup::TriggerMode::Uart,
                     "spi" => crate::setup::TriggerMode::Spi,
                     "i2c" => crate::setup::TriggerMode::I2c,
+                    "mfm" => crate::setup::TriggerMode::Mfm,
                     _ => crate::setup::TriggerMode::Pattern,
                 };
             }
@@ -2784,6 +2815,7 @@ impl App {
                     "uart" => DecoderKind::Uart,
                     "spi" => DecoderKind::Spi,
                     "i2c" => DecoderKind::I2c,
+                    "mfm" => DecoderKind::Mfm,
                     other => {
                         eprintln!("unknown decoder '{other}'");
                         continue;

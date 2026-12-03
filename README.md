@@ -17,11 +17,14 @@ transactions, two markers, and the decode table below. Times are counted from th
 ## Highlights
 
 - **Live view**: zoom at the pointer, pan, follow mode, an overview strip, scale in time per division.
-- **Protocol decoders** for UART, SPI and I2C, plus **Modbus RTU** on top of UART. They cost time in
-  proportion to the number of edges, not samples, and a setup screen shows example traces for the chosen
-  settings. UART baud rate and frame format can be detected from the capture.
-- **Triggers on the protocol**: wait for the text `sim 0`, the I2C sequence `S @50W 01 XX P`, or a Modbus
-  frame with a bad CRC, with separate pre-trigger and post-trigger. See [triggers](docs/triggers.md).
+- **Protocol decoders** for UART, SPI and I2C, plus **Modbus RTU** on top of UART, and **MFM** for the read
+  data of a floppy drive (sector ID and data records with CRC check, index pulses with the spindle speed).
+  They cost time in proportion to the number of edges, not samples, and a setup screen shows example traces
+  for the chosen settings. UART baud rate, frame format and the MFM data rate can be detected from the
+  capture.
+- **Triggers on the protocol**: wait for the text `sim 0`, the I2C sequence `S @50W 01 XX P`, a Modbus
+  frame with a bad CRC, or a floppy sector (`ID C4D H0 R01`, `DATA BAD`), with separate pre-trigger and
+  post-trigger. See [triggers](docs/triggers.md).
 - **Markers and measurements**: M1/M2 snap to edges, delta and 1/dt, and per-channel frequency, duty cycle
   and pulse widths over the window, between the markers or over the whole capture.
 - **Bus/Signal setup**: names, trace colors, buses with hex/decimal/binary values, collapsible groups, drag
@@ -72,7 +75,7 @@ F5 runs a capture, F8 or Shift+F5 stops it. Desktop entry, USB access without ro
 |---|---|
 | `bf-core` | Sample formats, the capture store (sparse change events plus per-block summaries), trigger conditions |
 | `bf-device` | The device interface, the simulator, the stock-firmware, LiteX-gateware and fx2lafw backends, the capture session with the trigger logic |
-| `bf-decode` | UART, SPI and I2C decoders, Modbus RTU, baud rate and frame format detection, the decoding engine, the pattern language |
+| `bf-decode` | UART, SPI, I2C and MFM decoders, Modbus RTU, baud rate, frame format and MFM data rate detection, the decoding engine, the pattern language |
 | `bf-io` | Capture file format and VCD export |
 | `bf-app` | The application (`blinkfeuer`) and the command line tool (`bfcli`) |
 

@@ -13,6 +13,7 @@ pub mod engine;
 pub mod framing;
 pub mod i2c;
 pub mod layer;
+pub mod mfm;
 pub mod modbus;
 pub mod spi;
 pub mod synth;
@@ -59,6 +60,28 @@ pub enum Kind {
     ModbusException,
     /// The CRC as transmitted (low byte first on the wire, shown as one 16-bit value).
     ModbusCrc,
+    /// MFM sync byte (A1 or C2 with a missing clock bit).
+    MfmSync,
+    /// MFM address mark (FE ID, FB data, F8 deleted data, FC index).
+    MfmMark,
+    /// MFM ID field: cylinder.
+    MfmTrack,
+    /// MFM ID field: head.
+    MfmHead,
+    /// MFM ID field: sector number.
+    MfmSector,
+    /// MFM ID field: size code N (128 << N bytes).
+    MfmSize,
+    /// The data bytes of a sector: `value` is their number.
+    MfmPayload,
+    /// CRC of an MFM record, as read ([`flag::CHECKSUM`] when wrong).
+    MfmCrc,
+    /// A whole ID record: `value` is [`mfm::chrn`].
+    MfmId,
+    /// A whole data record: `value` is the CHRN of its ID record, `bits` [`mfm::HAS_ID`] / [`mfm::DELETED`].
+    MfmData,
+    /// An index pulse: `value` is the spindle speed in 0.1 rpm (0: first pulse).
+    MfmIndex,
 }
 
 /// Bits of [`Annotation::flags`].
@@ -234,6 +257,17 @@ impl Annotation {
             | Kind::ModbusData
             | Kind::ModbusException
             | Kind::ModbusCrc => modbus::label(self, fmt),
+            Kind::MfmSync
+            | Kind::MfmMark
+            | Kind::MfmTrack
+            | Kind::MfmHead
+            | Kind::MfmSector
+            | Kind::MfmSize
+            | Kind::MfmPayload
+            | Kind::MfmCrc
+            | Kind::MfmId
+            | Kind::MfmData
+            | Kind::MfmIndex => mfm::label(self, fmt),
         };
         if self.flags & flag::BREAK != 0 {
             s.push_str(" BRK");
@@ -249,7 +283,8 @@ impl Annotation {
         if self.flags & flag::NAK != 0 {
             s.push_str(" NAK");
         }
-        if self.flags & flag::CHECKSUM != 0 && self.kind != Kind::ModbusCrc {
+        if self.flags & flag::CHECKSUM != 0 && !matches!(self.kind, Kind::ModbusCrc | Kind::MfmCrc)
+        {
             s.push_str(" BAD CRC");
         }
         s

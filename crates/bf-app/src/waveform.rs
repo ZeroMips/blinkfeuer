@@ -321,8 +321,11 @@ fn annotation_color(a: &Annotation, base: Color32) -> Color32 {
         theme::DEC_WARN
     } else {
         match a.kind {
-            Kind::Address | Kind::ModbusAddress => theme::DEC_ADDR,
-            Kind::Start | Kind::Stop | Kind::ModbusFunction => theme::DEC_MARK,
+            Kind::Address | Kind::ModbusAddress | Kind::MfmId => theme::DEC_ADDR,
+            Kind::Start | Kind::Stop | Kind::ModbusFunction | Kind::MfmSync | Kind::MfmMark => {
+                theme::DEC_MARK
+            }
+            Kind::MfmIndex => theme::DEC_WARN,
             Kind::ModbusException => theme::DEC_WARN,
             // A frame whose function code has the exception bit set.
             Kind::ModbusFrame if a.value & 0x80 != 0 => theme::DEC_WARN,
@@ -415,7 +418,7 @@ pub fn draw_annotations(
                     );
                 }
             }
-            Kind::Telegram | Kind::ModbusFrame => {
+            Kind::Telegram | Kind::ModbusFrame | Kind::MfmId | Kind::MfmData | Kind::MfmPayload => {
                 let (xa, xb) = (x0, x1.max(x0 + 1.0));
                 if xb - xa < 2.0 {
                     painter.rect_filled(
@@ -431,12 +434,23 @@ pub fn draw_annotations(
                 // The text stays at the left edge of the visible part, so a long telegram can be read
                 // while scrolling through it.
                 let (vx0, vx1) = (xa.max(rect.left()), xb.min(rect.right()));
-                // A telegram shows its characters, a Modbus frame its summary.
+                // A telegram shows its characters, an MFM data record its sector address and bytes,
+                // a Modbus frame its summary.
                 let text = match companion {
                     _ if vx1 - vx0 <= 14.0 => None,
                     Some(chars) if ann.kind == Kind::Telegram => {
                         let max_chars = ((vx1 - vx0) / 6.0) as usize + 4;
                         Some(telegram_text(telegram_chars(chars, ann), fmt, max_chars))
+                    }
+                    Some(bytes) if matches!(ann.kind, Kind::MfmData | Kind::MfmPayload) => {
+                        let max_chars = ((vx1 - vx0) / 6.0) as usize + 4;
+                        let data = bf_decode::mfm::record_data(bytes, ann);
+                        let body = telegram_text(data, fmt, max_chars);
+                        Some(match ann.kind {
+                            Kind::MfmPayload if !data.is_empty() => body,
+                            _ if data.is_empty() => ann.label(fmt),
+                            _ => format!("{}: {body}", ann.label(fmt)),
+                        })
                     }
                     _ if ann.kind == Kind::Telegram => None,
                     _ => Some(ann.label(fmt)),

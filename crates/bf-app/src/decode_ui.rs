@@ -4,6 +4,7 @@ use crate::theme;
 use crate::view::format_split;
 use bf_decode::engine::DecoderHandle;
 use bf_decode::i2c::{I2c, I2cConfig};
+use bf_decode::mfm::{Mfm, MfmConfig};
 use bf_decode::spi::{Spi, SpiConfig};
 use bf_decode::trigger::PatItem;
 use bf_decode::uart::{GapUnit, Parity, Protocol, Uart, UartConfig};
@@ -16,6 +17,7 @@ pub enum Config {
     Uart(UartConfig),
     Spi(SpiConfig),
     I2c(I2cConfig),
+    Mfm(MfmConfig),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,16 +25,23 @@ pub enum DecoderKind {
     Uart,
     Spi,
     I2c,
+    Mfm,
 }
 
 impl DecoderKind {
-    pub const ALL: [DecoderKind; 3] = [DecoderKind::Uart, DecoderKind::Spi, DecoderKind::I2c];
+    pub const ALL: [DecoderKind; 4] = [
+        DecoderKind::Uart,
+        DecoderKind::Spi,
+        DecoderKind::I2c,
+        DecoderKind::Mfm,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             DecoderKind::Uart => "UART",
             DecoderKind::Spi => "SPI",
             DecoderKind::I2c => "I2C",
+            DecoderKind::Mfm => "MFM",
         }
     }
 }
@@ -53,6 +62,7 @@ impl Config {
                 ..Default::default()
             }),
             DecoderKind::I2c => Config::I2c(I2cConfig { scl: 4, sda: 5 }),
+            DecoderKind::Mfm => Config::Mfm(MfmConfig::default()),
         }
     }
 
@@ -61,6 +71,7 @@ impl Config {
             Config::Uart(_) => DecoderKind::Uart,
             Config::Spi(_) => DecoderKind::Spi,
             Config::I2c(_) => DecoderKind::I2c,
+            Config::Mfm(_) => DecoderKind::Mfm,
         }
     }
 
@@ -69,6 +80,7 @@ impl Config {
             Config::Uart(c) => Box::new(Uart::new(c.clone())),
             Config::Spi(c) => Box::new(Spi::new(c.clone())),
             Config::I2c(c) => Box::new(I2c::new(c.clone())),
+            Config::Mfm(c) => Box::new(Mfm::new(c.clone())),
         }
     }
 }
@@ -119,6 +131,11 @@ mod help {
 
     pub const I2C_SCL: &str =
         "Clock line. Open-drain with a pull-up: idles high. Bits are valid while it is high.";
+    pub const MFM_DATA: &str = "Read data of the floppy drive (pin 30 of the 34-pin connector). Each short pulse is one flux transition; the time between pulses is 2, 3 or 4 bit cells.";
+    pub const MFM_INDEX: &str = "Index pulse of the drive (pin 8), once per revolution. Shown on the 'Index' row with the spindle speed. 'none' leaves it out.";
+    pub const MFM_ACTIVE_LOW: &str = "The drive's outputs are open collector: pulses pull the line low. Turn off if the signal was inverted on the way to the analyzer.";
+    pub const MFM_RATE: &str = "Data rate in kbit/s: 500 for HD disks (1.44 MB 3.5\", 1.2 MB 5.25\"), 250 for DD, 300 for a DD disk in a 360 rpm drive, 1000 for ED. A bit cell of the MFM stream is half a data bit. The decoder follows speed variations of a few percent.";
+    pub const MFM_DETECT: &str = "Measures the pulse spacing on the data channel and suggests the data rate. Useful when the sample rate of the capture is not exactly what it says, or the format is unknown. Needs a capture of a spinning disk and at least about 10 samples per bit cell.";
     pub const I2C_SDA: &str = "Data line. Open-drain with a pull-up: idles high. It changes only while SCL is low, except for START (SDA falls while SCL is high) and STOP (SDA rises while SCL is high).";
 }
 
@@ -279,6 +296,15 @@ pub fn validate(cfg: &Config) -> Option<String> {
             None
         }
         Config::I2c(c) => (c.scl == c.sda).then(|| format!("SCL and SDA are both CH{}.", c.scl)),
+        Config::Mfm(c) => {
+            if c.index == Some(c.data) {
+                Some(format!("Data and index are both CH{}.", c.data))
+            } else if !(c.rate.is_finite() && c.rate > 0.0) {
+                Some("Set a data rate.".into())
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -294,6 +320,10 @@ pub struct BaudProbe {
     pub format_request: Option<UartConfig>,
     /// The last answer and the settings it was for.
     pub format_result: Option<(UartConfig, Result<bf_decode::framing::FormatGuess, String>)>,
+    /// Detect the MFM data rate on this channel (`true`: pulses are low).
+    pub mfm_request: Option<(u8, bool)>,
+    /// The last answer and the channel and polarity it was for.
+    pub mfm_result: Option<((u8, bool), Result<bf_decode::mfm::RateGuess, String>)>,
 }
 
 /// The settings that tell decoders of one kind apart, e.g. "CH0, 19200 8E1".
@@ -322,6 +352,13 @@ pub fn short_summary(cfg: &Config) -> String {
             parts.join(", ")
         }
         Config::I2c(c) => format!("SCL CH{}, SDA CH{}", c.scl, c.sda),
+        Config::Mfm(c) => {
+            let mut s = format!("CH{}, {} kbit/s", c.data, (c.rate / 1e3).round());
+            if let Some(i) = c.index {
+                s.push_str(&format!(", index CH{i}"));
+            }
+            s
+        }
     }
 }
 
@@ -617,6 +654,97 @@ pub fn config_ui_with(
                 });
             });
         }
+        Config::Mfm(c) => {
+            section(ui, "Channels", |ui| {
+                grid(ui, &format!("{id}g1"), |ui| {
+                    changed |= param(ui, "Read data", help::MFM_DATA, |ui| {
+                        channel_combo(ui, &format!("{id}data"), &mut c.data, names)
+                    });
+                    changed |= param(ui, "Index", help::MFM_INDEX, |ui| {
+                        optional_channel_combo(ui, &format!("{id}index"), &mut c.index, names)
+                    });
+                    changed |= param(ui, "Level", help::MFM_ACTIVE_LOW, |ui| {
+                        ui.checkbox(&mut c.active_low, "pulses are low")
+                    });
+                });
+            });
+            section(ui, "Format", |ui| {
+                grid(ui, &format!("{id}g2"), |ui| {
+                    changed |= param(ui, "Data rate", help::MFM_RATE, |ui| {
+                        let mut kbit = c.rate / 1e3;
+                        let mut r = ui
+                            .horizontal(|ui| {
+                                let mut r = ui.add(
+                                    egui::DragValue::new(&mut kbit)
+                                        .range(10.0..=10_000.0)
+                                        .speed(1.0)
+                                        .suffix(" kbit/s"),
+                                );
+                                egui::ComboBox::from_id_salt(format!("{id}rates"))
+                                    .selected_text("presets")
+                                    .width(90.0)
+                                    .show_ui(ui, |ui| {
+                                        for (rate, text) in bf_decode::mfm::RATES {
+                                            if ui.selectable_label(c.rate == rate, text).clicked() {
+                                                kbit = rate / 1e3;
+                                                r.mark_changed();
+                                            }
+                                        }
+                                    });
+                                r
+                            })
+                            .inner;
+                        if (kbit * 1e3 - c.rate).abs() > 1e-6 {
+                            c.rate = kbit * 1e3;
+                            r.mark_changed();
+                        }
+                        r
+                    });
+                    if let Some(probe) = probe {
+                        changed |= param(ui, "Detect", help::MFM_DETECT, |ui| {
+                            let mut used = false;
+                            let key = (c.data, c.active_low);
+                            let mut r = ui
+                                .horizontal(|ui| {
+                                    if ui.button("Detect").clicked() {
+                                        probe.mfm_request = Some(key);
+                                    }
+                                    match &probe.mfm_result {
+                                        Some((k, Ok(g))) if *k == key => {
+                                            ui.label(format!("{:.1} kbit/s", g.rate / 1e3));
+                                            let note = if g.rate == g.measured {
+                                                "not a standard rate".to_string()
+                                            } else {
+                                                format!("measured {:.1}", g.measured / 1e3)
+                                            };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{note}, fit {:.0} %",
+                                                    g.fit * 100.0
+                                                ))
+                                                .color(theme::TEXT_DIM),
+                                            );
+                                            if ui.button("Use").clicked() {
+                                                c.rate = g.rate;
+                                                used = true;
+                                            }
+                                        }
+                                        Some((k, Err(e))) if *k == key => {
+                                            ui.colored_label(theme::DEC_ERR, e);
+                                        }
+                                        _ => {}
+                                    }
+                                })
+                                .response;
+                            if used {
+                                r.mark_changed();
+                            }
+                            r
+                        });
+                    }
+                });
+            });
+        }
     }
     changed
 }
@@ -641,13 +769,15 @@ fn kind_color(k: DecoderKind) -> Color32 {
         DecoderKind::Uart => theme::DEC_ADDR,
         DecoderKind::Spi => theme::DEC_MARK,
         DecoderKind::I2c => theme::DEC_WARN,
+        DecoderKind::Mfm => theme::DEC_ERR,
     }
 }
 
-const KIND_BLURB: [(DecoderKind, &str); 3] = [
+const KIND_BLURB: [(DecoderKind, &str); 4] = [
     (DecoderKind::Uart, "Asynchronous serial: one data line, no clock. Frames of start bit, data, optional parity and stop bits."),
     (DecoderKind::Spi, "Synchronous serial with a clock: MOSI/MISO data words, framed by chip select. Four modes (CPOL/CPHA)."),
     (DecoderKind::I2c, "Two-wire bus: SCL clock and SDA data with START/STOP conditions, a 7-bit address and acknowledged bytes."),
+    (DecoderKind::Mfm, "Floppy disk read data (MFM): bytes after the A1 sync marks, sector ID and data records with CRC check, index pulses with the spindle speed."),
 ];
 
 /// The decoder setup screen: the list on the left, the selected decoder's settings and an example
@@ -879,7 +1009,9 @@ fn decoder_example(ui: &mut egui::Ui, e: &Entry, st: &mut SetupState, names: &[S
                 for line in &p.caption {
                     ui.label(RichText::new(line).color(theme::TEXT_DIM).size(11.0));
                 }
-                ui.label(RichText::new("Dots mark where the decoder samples; the lane below shows what it decodes.").color(theme::TEXT_DIM).size(11.0));
+                if !p.marks.is_empty() {
+                    ui.label(RichText::new("Dots mark where the decoder samples; the lane below shows what it decodes.").color(theme::TEXT_DIM).size(11.0));
+                }
             }
         }
     });
@@ -919,13 +1051,19 @@ fn info_text(a: &Annotation) -> String {
     v.join(", ")
 }
 
-/// The info column: a Modbus frame lists its bytes (in hex) before the info words.
-fn info_with_bytes(a: &Annotation, chars: &[Annotation]) -> String {
+/// The info column: a Modbus frame lists its bytes (in hex), an MFM data record its data bytes (in
+/// `fmt`, at most `max`), before the info words.
+fn info_with_bytes(a: &Annotation, chars: &[Annotation], fmt: Format, max: usize) -> String {
     let info = info_text(a);
-    if a.kind != Kind::ModbusFrame {
-        return info;
-    }
-    let bytes = bf_decode::telegram_text(bf_decode::telegram_chars(chars, a), Format::Hex, 300);
+    let bytes = match a.kind {
+        Kind::ModbusFrame => {
+            bf_decode::telegram_text(bf_decode::telegram_chars(chars, a), Format::Hex, max)
+        }
+        Kind::MfmData | Kind::MfmPayload => {
+            bf_decode::telegram_text(bf_decode::mfm::record_data(chars, a), fmt, max)
+        }
+        _ => return info,
+    };
     if info.is_empty() {
         bytes
     } else {
@@ -966,24 +1104,32 @@ enum PatternScope {
     Items,
     /// The rows hold characters of lane 0 (telegrams, Modbus frames): a row containing a match is a hit.
     Contents,
+    /// The rows are records (MFM): a pattern is the whole query, no text search besides it.
+    Records,
     None,
 }
 
 fn pattern_scope(cfg: &Config, lane: usize) -> PatternScope {
     match (cfg, lane) {
-        (Config::Uart(_), 0) | (Config::Spi(_), 0 | 1) | (Config::I2c(_), 0) => PatternScope::Items,
+        (Config::Uart(_), 0)
+        | (Config::Spi(_), 0 | 1)
+        | (Config::I2c(_), 0)
+        | (Config::Mfm(_), 0) => PatternScope::Items,
+        (Config::Mfm(_), 2) => PatternScope::Records,
         (Config::Uart(_), 1) => PatternScope::Contents,
         _ => PatternScope::None,
     }
 }
 
-/// The query in the trigger pattern language of the decoder (UART: hex, or text when it has a
-/// backslash escape; SPI: words; I2C: events). `None` if it is not a pattern.
-fn query_pattern(cfg: &Config, raw: &str) -> Option<Vec<PatItem>> {
+/// The query in the trigger pattern language of the decoder for `lane` (UART: hex, or text when it has
+/// a backslash escape; SPI: words; I2C: events; MFM: hex bytes, or a record on the records lane).
+/// `None` if it is not a pattern.
+fn query_pattern(cfg: &Config, lane: usize, raw: &str) -> Option<Vec<PatItem>> {
     let raw = raw.trim();
     let items = match cfg {
         Config::Uart(_) if raw.contains('\\') => crate::setup::parse_text_pattern(raw),
         Config::Uart(_) => crate::setup::parse_hex_pattern(raw),
+        Config::Mfm(_) => crate::setup::parse_mfm_pattern(raw, lane != 2),
         Config::Spi(c) => crate::setup::parse_word_pattern(raw, c.bits as u32),
         Config::I2c(_) => crate::setup::parse_i2c_pattern(raw),
     }
@@ -1016,7 +1162,8 @@ fn search_slice(
     let ok = |a: &Annotation| !errors_only || a.is_error();
     // On telegram and frame rows a query that is a pattern follows the pattern's rules only (Modbus
     // frames from their first byte, as in the trigger); words still search the text.
-    let text = !(s.scope == PatternScope::Contents && s.pattern.is_some());
+    let text =
+        !(matches!(s.scope, PatternScope::Contents | PatternScope::Records) && s.pattern.is_some());
     for (i, a) in lane.iter().enumerate().take(end).skip(s.scanned) {
         let mut hit =
             text && ok(a) && !query.is_empty() && matches(a, lane_name, &query, fmt, chars);
@@ -1032,7 +1179,7 @@ fn search_slice(
                         p.found_in(inside)
                     };
             }
-            (Some(p), PatternScope::Items) => {
+            (Some(p), PatternScope::Items | PatternScope::Records) => {
                 if let Some(first) = p.feed(i, a) {
                     for (j, b) in lane.iter().enumerate().take(i + 1).skip(first) {
                         if ok(b) {
@@ -1083,8 +1230,18 @@ fn matches(a: &Annotation, lane: &str, q: &str, fmt: Format, chars: &[Annotation
         }
     }
     lane.to_ascii_lowercase().contains(q)
-        || (a.flags != 0 || a.kind == Kind::Address || a.kind == Kind::ModbusFrame)
-            && info_with_bytes(a, chars).to_ascii_lowercase().contains(q)
+        || (a.flags != 0
+            || matches!(
+                a.kind,
+                Kind::Address | Kind::ModbusFrame | Kind::MfmData | Kind::MfmPayload
+            ))
+            && (info_with_bytes(a, chars, fmt, usize::MAX)
+                .to_ascii_lowercase()
+                .contains(q)
+                || fmt != Format::Hex
+                    && info_with_bytes(a, chars, Format::Hex, usize::MAX)
+                        .to_ascii_lowercase()
+                        .contains(q))
 }
 
 /// The row to jump to from the selection (the row whose annotation starts at `sel`) in direction `dir`
@@ -1257,7 +1414,7 @@ pub fn table_ui(
         if st.search.as_ref().is_none_or(|s| s.key != key) {
             let scope = pattern_scope(&entry.cfg, st.lane);
             let pattern = (scope != PatternScope::None)
-                .then(|| query_pattern(&entry.cfg, &key.raw))
+                .then(|| query_pattern(&entry.cfg, st.lane, &key.raw))
                 .flatten()
                 .and_then(bf_decode::trigger::PatternSearch::new);
             st.search = Some(Search {
@@ -1406,7 +1563,10 @@ pub fn table_ui(
                 } else {
                     theme::DEC_WARN
                 };
-                (a.label(fmt), (info_with_bytes(a, chars), info_color))
+                (
+                    a.label(fmt),
+                    (info_with_bytes(a, chars, fmt, 400), info_color),
+                )
             };
             let third_color = if is_telegram_lane {
                 theme::TEXT_DIM
@@ -1495,6 +1655,10 @@ impl Config {
                 (2..=32).contains(&c.bits),
             ),
             Config::I2c(c) => (vec![c.scl, c.sda], true),
+            Config::Mfm(c) => (
+                [Some(c.data), c.index].into_iter().flatten().collect(),
+                c.rate.is_finite() && c.rate > 0.0,
+            ),
         };
         if !ok {
             return Err("impossible settings".into());
@@ -1548,7 +1712,7 @@ pub fn write_csv(
             a.end,
             a.kind,
             csv_field(&text),
-            csv_field(&info_with_bytes(a, chars))
+            csv_field(&info_with_bytes(a, chars, fmt, usize::MAX))
         )?;
     }
     Ok(())
@@ -1720,7 +1884,10 @@ mod tests {
         ));
         assert!(matches(&frame, "Frame", "crc", Format::Hex, &chars));
         assert!(!matches(&frame, "Frame", "65 03", Format::Hex, &chars));
-        assert_eq!(info_with_bytes(&frame, &chars), "65 06 01 01  (CRC error)");
+        assert_eq!(
+            info_with_bytes(&frame, &chars, Format::Hex, 300),
+            "65 06 01 01  (CRC error)"
+        );
     }
 
     /// A search of `query` over `lane` of a decoder with settings `cfg`.
@@ -1738,7 +1905,8 @@ mod tests {
             },
             scanned: 0,
             hits: Vec::new(),
-            pattern: query_pattern(cfg, query).and_then(bf_decode::trigger::PatternSearch::new),
+            pattern: query_pattern(cfg, lane_no, query)
+                .and_then(bf_decode::trigger::PatternSearch::new),
             scope,
         }
     }
@@ -1832,6 +2000,97 @@ mod tests {
         assert_eq!(
             hits(&modbus, &frames, &chars, 1, "06 01"),
             Vec::<u32>::new()
+        );
+    }
+
+    /// The lanes of the MFM decoder over three 128-byte sectors (cylinder 4D, head 0; sector 2 with a
+    /// bad data CRC, sector 3 deleted).
+    fn mfm_lanes() -> Vec<Vec<Annotation>> {
+        use bf_decode::synth::{mfm_sector, Wave};
+        let mut bits = Vec::new();
+        for r in 1..=3u8 {
+            let mut sec = mfm_sector(0x4D, 0, r, &[r; 128], r == 3);
+            if r == 2 {
+                // Swap a clock/data pair inside the payload: valid MFM, wrong data.
+                let i = 1300;
+                sec[i + 1] = !sec[i + 1];
+                sec[i] = !sec[i + 1] && !sec[i - 1];
+                sec[i + 2] = !sec[i + 3] && !sec[i + 1];
+            }
+            bits.extend(sec);
+        }
+        let mut w = Wave::new(25e6, bits.len() * 25 + 100, 1);
+        w.flux(0, 50.0, 25.0, &bits, 4, true, |_| 0.0);
+        let mut st = bf_core::CaptureStore::new(bf_core::StoreConfig::new(
+            bf_core::ChannelCount::new(8).unwrap(),
+            25e6,
+        ));
+        st.push_samples(&w.samples);
+        let all = bf_decode::engine::decode_all(Config::default_for(DecoderKind::Mfm).build(), &st);
+        let mut lanes = vec![Vec::new(); 4];
+        for a in all {
+            lanes[a.lane as usize].push(a);
+        }
+        lanes
+    }
+
+    #[test]
+    fn search_finds_mfm_records_and_bytes() {
+        let mfm = Config::default_for(DecoderKind::Mfm);
+        let l = mfm_lanes();
+        let rec = &l[2];
+        // Rows: ID 1, data 1, ID 2, data 2 (bad), ID 3, deleted data 3.
+        assert_eq!(rec.len(), 6);
+        let h = |q: &str| hits(&mfm, rec, &l[0], 2, q);
+        assert_eq!(h("ID R02"), vec![2]);
+        assert_eq!(h("C4D R0X"), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(h("DATA"), vec![1, 3]);
+        assert_eq!(h("DEL"), vec![5]);
+        assert_eq!(h("BAD"), vec![3]);
+        assert_eq!(h("data r2 bad"), vec![3]);
+        assert_eq!(h("H1"), Vec::<u32>::new());
+        // On the bytes row a hex pattern: the ID mark of sector 3 and its fields.
+        let bytes = &l[0];
+        let found = hits(&mfm, bytes, bytes, 0, "FE 4D 00 03");
+        assert_eq!(found.len(), 4);
+        let vals: Vec<u32> = found.iter().map(|&i| bytes[i as usize].value).collect();
+        assert_eq!(vals, vec![0xFE, 0x4D, 0x00, 0x03]);
+        // A record pattern means nothing on the bytes row (text search only).
+        assert!(hits(&mfm, bytes, bytes, 0, "ID R02").is_empty());
+    }
+
+    #[test]
+    fn mfm_data_records_show_and_find_their_bytes() {
+        let mfm = Config::default_for(DecoderKind::Mfm);
+        let l = mfm_lanes();
+        let (bytes, rec) = (&l[0], &l[2]);
+        // Data of sector 1: 128 times 01; the bad record says so after its bytes.
+        assert_eq!(
+            info_with_bytes(&rec[1], bytes, Format::Hex, 3),
+            "01 01 01..."
+        );
+        assert_eq!(
+            info_with_bytes(&rec[1], bytes, Format::Hex, usize::MAX).len(),
+            128 * 3 - 1
+        );
+        assert!(info_with_bytes(&rec[3], bytes, Format::Hex, 2).ends_with("(CRC error)"));
+        assert_eq!(
+            info_with_bytes(&rec[0], bytes, Format::Hex, 9),
+            "",
+            "ID records have no data"
+        );
+        // The contents can be searched on the records row and the fields row.
+        assert_eq!(hits(&mfm, rec, bytes, 2, "03 03 03"), vec![5]);
+        let fields = &l[1];
+        let payload_rows: Vec<u32> = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.kind == Kind::MfmPayload)
+            .map(|(i, _)| i as u32)
+            .collect();
+        assert_eq!(
+            hits(&mfm, fields, bytes, 1, "01 01 01"),
+            vec![payload_rows[0]]
         );
     }
 

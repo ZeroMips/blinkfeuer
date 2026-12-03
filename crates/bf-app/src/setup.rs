@@ -5,9 +5,10 @@ use crate::decode_ui::Config;
 use crate::rows::Layout;
 use bf_core::Cond;
 use bf_decode::i2c::I2cConfig;
+use bf_decode::mfm::MfmConfig;
 use bf_decode::spi::SpiConfig;
 use bf_decode::trigger::{
-    I2cMatch, PatItem, ProtocolTrigger, SpiLane, SpiMatch, TriggerAt, UartMatch,
+    I2cMatch, MfmLane, MfmMatch, PatItem, ProtocolTrigger, SpiLane, SpiMatch, TriggerAt, UartMatch,
 };
 use bf_decode::uart::{Protocol, UartConfig};
 use bf_decode::Format;
@@ -33,14 +34,16 @@ pub enum TriggerMode {
     Uart,
     Spi,
     I2c,
+    Mfm,
 }
 
 impl TriggerMode {
-    pub const ALL: [TriggerMode; 4] = [
+    pub const ALL: [TriggerMode; 5] = [
         TriggerMode::Pattern,
         TriggerMode::Uart,
         TriggerMode::Spi,
         TriggerMode::I2c,
+        TriggerMode::Mfm,
     ];
 
     pub fn label(self) -> &'static str {
@@ -49,6 +52,7 @@ impl TriggerMode {
             TriggerMode::Uart => "UART",
             TriggerMode::Spi => "SPI",
             TriggerMode::I2c => "I2C",
+            TriggerMode::Mfm => "MFM",
         }
     }
 }
@@ -114,6 +118,17 @@ pub struct ProtocolSetup {
     pub i2c_pattern: String,
     /// Also fire on any byte that was not acknowledged.
     pub i2c_or_nak: bool,
+    pub mfm: MfmConfig,
+    pub mfm_source: Option<u32>,
+    /// Look at the bytes instead of the records.
+    pub mfm_bytes: bool,
+    /// What to look for: a record ("ID C4D H0 R01", "DATA R01", "BAD", see
+    /// [`bf_decode::mfm::parse_record_pattern`]), or with `mfm_bytes` bytes in hex as for UART.
+    pub mfm_pattern: String,
+    /// Bytes as hex for `mfm_bytes` (kept apart from the record, so switching keeps both).
+    pub mfm_byte_pattern: String,
+    /// Also fire on any record with a CRC error or cut short.
+    pub mfm_or_bad: bool,
     /// Settings of older versions, turned into the patterns when a setup is read (never written).
     #[serde(skip_serializing)]
     pub spi_value: Option<String>,
@@ -156,6 +171,12 @@ impl Default for ProtocolSetup {
             i2c_source: None,
             i2c_pattern: "@50".into(),
             i2c_or_nak: false,
+            mfm: MfmConfig::default(),
+            mfm_source: None,
+            mfm_bytes: false,
+            mfm_pattern: "ID R01".into(),
+            mfm_byte_pattern: "FE 00 00 01".into(),
+            mfm_or_bad: false,
             spi_value: None,
             spi_care: None,
             i2c_what: None,
@@ -525,6 +546,7 @@ pub fn format_i2c_pattern(items: &[PatItem]) -> String {
             PatItem::Start { repeated: true } => "Sr".into(),
             PatItem::Stop => "P".into(),
             PatItem::Gap => "*".into(),
+            PatItem::MfmRecord(p) => bf_decode::mfm::format_record_pattern(&p),
             PatItem::Char { value, care } => format_value(value, care, 8),
             PatItem::CharNak { value, care } => format!("{}!", format_value(value, care, 8)),
             PatItem::Address {
@@ -545,6 +567,16 @@ pub fn format_i2c_pattern(items: &[PatItem]) -> String {
         })
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// An MFM pattern: one record (see [`bf_decode::mfm::parse_record_pattern`]), or with `bytes` a hex
+/// byte pattern as for UART.
+pub fn parse_mfm_pattern(text: &str, bytes: bool) -> Result<Vec<PatItem>, String> {
+    if bytes {
+        parse_hex_pattern(text)
+    } else {
+        bf_decode::mfm::parse_record_pattern(text).map(|p| vec![PatItem::MfmRecord(p)])
+    }
 }
 
 pub fn parse_hex_u32(text: &str) -> Result<u32, String> {
@@ -599,6 +631,18 @@ impl ProtocolSetup {
         }
     }
 
+    /// The typed MFM pattern (a record, or bytes).
+    pub fn mfm_items(&self) -> Result<Vec<PatItem>, String> {
+        parse_mfm_pattern(
+            if self.mfm_bytes {
+                &self.mfm_byte_pattern
+            } else {
+                &self.mfm_pattern
+            },
+            self.mfm_bytes,
+        )
+    }
+
     /// These settings with the linked decoders' settings put in (`decoders`: id and settings). A link
     /// to a decoder that is missing or of another kind is ignored: the own settings apply.
     pub fn resolved(&self, decoders: &[(u32, Config)]) -> ProtocolSetup {
@@ -614,6 +658,9 @@ impl ProtocolSetup {
         }
         if let Some(Config::I2c(c)) = find(self.i2c_source) {
             p.i2c = c.clone();
+        }
+        if let Some(Config::Mfm(c)) = find(self.mfm_source) {
+            p.mfm = c.clone();
         }
         p
     }
@@ -634,6 +681,10 @@ impl ProtocolSetup {
                 self.i2c = c.clone();
                 self.i2c_source = None;
             }
+            Config::Mfm(c) if self.mfm_source == Some(id) => {
+                self.mfm = c.clone();
+                self.mfm_source = None;
+            }
             _ => {}
         }
     }
@@ -645,6 +696,7 @@ impl ProtocolSetup {
             &mut self.uart_source,
             &mut self.spi_source,
             &mut self.i2c_source,
+            &mut self.mfm_source,
         ] {
             *src = src.and_then(map);
         }
@@ -684,6 +736,24 @@ impl ProtocolSetup {
                 self.i2c.clone(),
                 I2cMatch::pattern(parse_i2c_pattern(&self.i2c_pattern)?, self.i2c_or_nak),
             ),
+            TriggerMode::Mfm => {
+                let lane = if self.mfm_bytes {
+                    MfmLane::Bytes
+                } else {
+                    MfmLane::Records
+                };
+                // An empty record entry with "or bad" looks for bad records only.
+                let items =
+                    if !self.mfm_bytes && self.mfm_or_bad && self.mfm_pattern.trim().is_empty() {
+                        Vec::new()
+                    } else {
+                        self.mfm_items()?
+                    };
+                ProtocolTrigger::Mfm(
+                    self.mfm.clone(),
+                    MfmMatch::pattern(lane, items, self.mfm_or_bad),
+                )
+            }
         };
         t.check()?;
         Ok(Some(t))
@@ -723,6 +793,17 @@ impl ProtocolSetup {
                 ("", true) => "I2C NAK".into(),
                 (p, nak) => format!("I2C {p}{}", if nak { " or NAK" } else { "" }),
             },
+            TriggerMode::Mfm => {
+                let (what, p) = if self.mfm_bytes {
+                    ("bytes ", self.mfm_byte_pattern.trim())
+                } else {
+                    ("", self.mfm_pattern.trim())
+                };
+                match (p, self.mfm_or_bad) {
+                    ("", true) if !self.mfm_bytes => "MFM bad record".into(),
+                    (p, bad) => format!("MFM {what}{p}{}", if bad { " or bad record" } else { "" }),
+                }
+            }
         }
     }
 }
@@ -1183,6 +1264,41 @@ mod tests {
     fn protocol_settings_build_triggers_or_say_what_is_wrong() {
         let mut p = ProtocolSetup::default();
         assert!(p.build(TriggerMode::Pattern).unwrap().is_none());
+        // MFM: a record, bytes, only bad records.
+        let mut m = ProtocolSetup::default();
+        assert_eq!(
+            m.build(TriggerMode::Mfm).unwrap(),
+            Some(ProtocolTrigger::Mfm(
+                MfmConfig::default(),
+                MfmMatch::record(bf_decode::mfm::parse_record_pattern("ID R01").unwrap())
+            ))
+        );
+        assert_eq!(m.summary(TriggerMode::Mfm), "MFM ID R01");
+        m.mfm_pattern = "R1 Q".into();
+        assert!(m.build(TriggerMode::Mfm).is_err());
+        m.mfm_pattern = String::new();
+        assert!(m.build(TriggerMode::Mfm).is_err(), "nothing to look for");
+        m.mfm_or_bad = true;
+        assert!(matches!(
+            m.build(TriggerMode::Mfm).unwrap(),
+            Some(ProtocolTrigger::Mfm(_, MfmMatch { ref items, or_bad: true, .. })) if items.is_empty()
+        ));
+        assert_eq!(m.summary(TriggerMode::Mfm), "MFM bad record");
+        m.mfm_bytes = true;
+        assert!(matches!(
+            m.build(TriggerMode::Mfm).unwrap(),
+            Some(ProtocolTrigger::Mfm(
+                _,
+                MfmMatch {
+                    lane: MfmLane::Bytes,
+                    ..
+                }
+            ))
+        ));
+        assert_eq!(
+            m.summary(TriggerMode::Mfm),
+            "MFM bytes FE 00 00 01 or bad record"
+        );
         // UART: the default text, then a hex entry, then nothing typed at all.
         assert_eq!(
             p.build(TriggerMode::Uart).unwrap(),
